@@ -3,7 +3,11 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from suzuka_gguf.components.cache import latest_snapshot, snapshot_files, get_cached_repositories
+from suzuka_gguf.components.cache import (
+    cached_files,
+    get_cached_repositories,
+    latest_snapshot,
+)
 from suzuka_gguf.components.path_resolver import PathResolver
 from suzuka_gguf.components.utils import human_size, is_gguf_filename
 
@@ -45,26 +49,19 @@ def show_repository(cache_dir: Path, repo: str) -> int:
         print(f"Not cached: {repo}")
         return 1
 
-    info = latest_snapshot(repo_dir)
-
-    if not info:
-        print("No snapshot found.")
-        return 1
-
-    _, snapshot = info
-    files = snapshot_files(snapshot)
+    files = cached_files(repo_dir)
 
     if not files:
         print("No files found.")
         return 0
 
-    for file in files:
+    for relative, file in files:
         try:
             size = human_size(file.stat().st_size)
         except OSError:
             size = "-"
 
-        print(f"{size:>10}  {file.relative_to(snapshot)}")
+        print(f"{size:>10}  {relative}")
 
     return 0
 
@@ -88,12 +85,12 @@ def show_cached_files(cache_dir: Path) -> int:
             print()
             continue
 
-        revision, snapshot = info
+        revision, _ = info
         print(f"{repo}  ({revision[:12]})")
 
         model_files = [
-            file
-            for file in snapshot_files(snapshot)
+            (relative, file)
+            for relative, file in cached_files(repo_dir)
             if is_gguf_filename(file.name) and "mmproj" not in file.name
         ]
 
@@ -102,10 +99,10 @@ def show_cached_files(cache_dir: Path) -> int:
             print()
             continue
 
-        for file in model_files:
+        for relative, file in model_files:
             print(
                 f"  {human_size(file.stat().st_size):>10}"
-                f"  {file.relative_to(snapshot)}"
+                f"  {relative}"
             )
 
         print()

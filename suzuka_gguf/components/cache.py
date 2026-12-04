@@ -31,18 +31,21 @@ def find_cached_file(cache_dir: Path, filename: str) -> Path:
     matches = []
 
     for _, repo_dir in get_cached_repositories(cache_dir):
-        info = latest_snapshot(repo_dir)
+        found = None
 
-        if not info:
-            continue
+        for _, snapshot in repo_snapshots(repo_dir):
+            for file in snapshot_files(snapshot):
+                if file.name in candidates or str(
+                    file.relative_to(snapshot)
+                ) in candidates:
+                    found = file
+                    break
 
-        _, snapshot = info
+            if found is not None:
+                break
 
-        for file in snapshot_files(snapshot):
-            if file.name in candidates or str(
-                file.relative_to(snapshot)
-            ) in candidates:
-                matches.append(file)
+        if found is not None:
+            matches.append(found)
 
     if not matches:
         raise FileNotFoundError(f"file is not cached: {filename}")
@@ -56,29 +59,70 @@ def find_cached_file(cache_dir: Path, filename: str) -> Path:
     return matches[0]
 
 
-def latest_snapshot(repo_dir: Path) -> tuple[str, Path] | None:
-    refs = repo_dir / "refs"
-    main = refs / "main"
+def repo_snapshots(repo_dir: Path) -> list[tuple[str, Path]]:
+    """Cached snapshots in preference order: refs/main first, then newest.
+
+    llama.cpp writes one partial snapshot per download (holding only the
+    files of that pull) and points refs/main at the revision of the latest
+    one, so a file pulled earlier lives in a different snapshot.  Lookups
+    must therefore search every snapshot, not only refs/main.
+    """
+    snapshots_dir = repo_dir / "snapshots"
+
+    if not snapshots_dir.is_dir():
+        return []
+
+    ordered: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    main = repo_dir / "refs" / "main"
 
     if main.is_file():
-        commit = main.read_text(encoding="utf-8").strip()
-        snapshot = repo_dir / "snapshots" / commit
+        try:
+            commit = main.read_text(encoding="utf-8").strip()
+        except OSError:
+            commit = ""
 
-        if snapshot.is_dir():
-            return commit, snapshot
+        snapshot = snapshots_dir / commit
 
-    snapshots = repo_dir / "snapshots"
+        if commit and snapshot.is_dir():
+            ordered.append((commit, snapshot))
+            seen.add(commit)
 
-    if not snapshots.is_dir():
-        return None
+    rest = [
+        path
+        for path in snapshots_dir.iterdir()
+        if path.is_dir() and path.name not in seen
+    ]
+    rest.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    ordered.extend((path.name, path) for path in rest)
 
-    dirs = [p for p in snapshots.iterdir() if p.is_dir()]
+    return ordered
 
-    if not dirs:
-        return None
 
-    snapshot = max(dirs, key=lambda p: p.stat().st_mtime)
-    return snapshot.name, snapshot
+def latest_snapshot(repo_dir: Path) -> tuple[str, Path] | None:
+    snapshots = repo_snapshots(repo_dir)
+    return snapshots[0] if snapshots else None
+
+
+def cached_files(repo_dir: Path) -> list[tuple[str, Path]]:
+    """Files of every snapshot, deduplicated by relative path.
+
+    The first snapshot in preference order wins (refs/main, then newest).
+    """
+    files: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+
+    for _, snapshot in repo_snapshots(repo_dir):
+        for file in snapshot_files(snapshot):
+            relative = str(file.relative_to(snapshot))
+
+            if relative in seen:
+                continue
+
+            seen.add(relative)
+            files.append((relative, file))
+
+    return files
 
 
 def snapshot_files(snapshot: Path) -> list[Path]:
@@ -228,23 +272,22 @@ def cached_model_file(
     if not path.is_dir():
         raise FileNotFoundError(f"model is not cached: {repo}")
 
-    info = latest_snapshot(path)
-
-    if not info:
-        raise FileNotFoundError(f"no snapshot found for: {repo}")
-
-    _, snapshot = info
-
     if filename:
         for candidate in model_filename_candidates(filename):
-            candidate_path = snapshot / candidate
+            for _, snapshot in repo_snapshots(path):
+                candidate_path = snapshot / candidate
 
-            if candidate_path.is_file():
-                return candidate_path
+                if candidate_path.is_file():
+                    return candidate_path
 
         raise FileNotFoundError(f"file is not cached: {repo}/{filename}")
 
-    files = snapshot_files(snapshot)
+    snapshots = repo_snapshots(path)
+
+    if not snapshots:
+        raise FileNotFoundError(f"no snapshot found for: {repo}")
+
+    files = snapshot_files(snapshots[0][1])
 
     ggufs = [
         p
